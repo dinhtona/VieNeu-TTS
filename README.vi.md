@@ -2,6 +2,7 @@
 
 [![Awesome](https://img.shields.io/badge/Awesome-NLP-green?logo=github)](https://github.com/keon/awesome-nlp)
 [![Discord](https://img.shields.io/badge/Discord-Join%20Us-5865F2?logo=discord&logoColor=white)](https://discord.gg/yJt8kzjzWZ)
+[![Sponsor](https://img.shields.io/github/sponsors/pnnbao97?label=Sponsor&logo=githubsponsors&color=EA4AAA)](https://github.com/sponsors/pnnbao97)
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1b9PO-lcGZX9pEkEwQmu8MfhSnjxKrALW?usp=sharing)
 [![Hugging Face VieNeu-TTS-v3-Turbo](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-v3--Turbo-red)](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo)
@@ -17,7 +18,9 @@
 >
 > VieNeu-TTS v4 clone giọng với độ trung thực **gần như bản gốc**: chỉ cần một clip ngắn là tái tạo được giọng với độ giống rất cao.
 >
-> Vì khả năng clone quá mạnh và nguy cơ bị lạm dụng, **v4 là bản độc quyền, không mã nguồn mở**. v4 chỉ có qua **VieNeu API / vieneu.io**.
+> Vì khả năng clone quá mạnh và nguy cơ bị lạm dụng, **v4 là bản độc quyền, không mã nguồn mở**. v4 chỉ có qua **[VieNeu API](https://docs.vieneu.io/vi/) / [vieneu.io](https://www.vieneu.io)**.
+>
+> **Dùng v4 trong code hoặc qua trợ lý AI:** tài liệu API ở **[docs.vieneu.io](https://docs.vieneu.io/vi/)** — base URL `https://api.vieneu.io/api/v1`, `POST /v1/audio/speech` tương thích OpenAI. Bản cho máy đọc: [llms.txt](https://docs.vieneu.io/llms.txt), [OpenAPI](https://docs.vieneu.io/openapi.json). Không cần code: máy chủ MCP `https://api.vieneu.io/mcp` dùng được trong Claude, ChatGPT, Cursor ([hướng dẫn](https://docs.vieneu.io/vi/docs/integrations/mcp)).
 >
 > **VieNeu-TTS v3 Turbo vẫn là bản mã nguồn mở mới nhất trong repo này.** Các bản mở tiếp theo, kể cả v3.x, cũng sẽ được phát hành ở đây.
 
@@ -601,11 +604,11 @@ Model merge đọc bằng đúng giọng đó từ speaker embedding đã đóng
 
 ## 🌟 Star History
 
-<a href="https://github.com/pnnbao97/VieNeu-TTS/stargazers">
+<a href="https://www.star-history.com/?repos=pnnbao97%2Fvieneu-tts&type=date&legend=top-left">
  <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/pnnbao97/star-charts/main/charts/pnnbao97/VieNeu-TTS/dark.svg" />
-   <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/pnnbao97/star-charts/main/charts/pnnbao97/VieNeu-TTS/light.svg" />
-   <img alt="Star History Chart" src="https://raw.githubusercontent.com/pnnbao97/star-charts/main/charts/pnnbao97/VieNeu-TTS/light.svg" />
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=pnnbao97/vieneu-tts&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=pnnbao97/vieneu-tts&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=pnnbao97/vieneu-tts&type=date&legend=top-left" />
  </picture>
 </a>
 

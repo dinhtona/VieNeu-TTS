@@ -30,15 +30,25 @@ _STREAM_LEADIN_FRAMES = 4
 from .configuration_v3_turbo import VieNeuV3TurboConfig
 from .hub_load_v3_turbo import load_v3_turbo_checkpoint
 from .modeling_v3_turbo import VieNeuV3TurboForTTS, _sample_token
+from .capture_lock import CAPTURE_LOCK, gpu_work
 from .rep_history import DEFAULT_REP_WINDOW, RepetitionHistory
 from vieneu_utils.core_utils import (BABBLE_MAX_RETRIES, CODEC_SAMPLES_PER_FRAME, babble_suspect,
-                                     babble_prefer, babble_log_line,
-                                     gap_guard_settings, gap_suspect, gap_prefer,
-                                     gap_log_line, gap_guard_note, cap_silence_gaps)
+                                     babble_prefer, babble_log_line, warn_ref_duration,
+                                     trust_remote_code_enabled)
 import logging
 
 # Reference clips longer than this are trimmed before enrollment.
 _MAX_REF_SECONDS = 8.0
+
+# The official MOSS audio tokenizer ships its modelling code in the repo (config.json
+# auto_map), so it is loaded with trust_remote_code=True by exact repo id. Any other
+# ``moss_tokenizer_path`` is caller-supplied and runs its repo's Python only with
+# VIENEU_TRUST_REMOTE_CODE=1 (GHSA-v89x-433c-4w5r).
+TRUSTED_MOSS_TOKENIZER = "OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano"
+
+
+def moss_trust_remote_code(moss_tokenizer_path) -> bool:
+    return str(moss_tokenizer_path) == TRUSTED_MOSS_TOKENIZER or trust_remote_code_enabled()
 
 
 class VieNeuTTSv3Turbo:
@@ -68,7 +78,10 @@ class VieNeuTTSv3Turbo:
         from transformers import AutoTokenizer, AutoModel
         tok_path = tokenizer_path or checkpoint_path
         tok_sub = None if tokenizer_path else (model_subfolder or None)
-        self.tokenizer = AutoTokenizer.from_pretrained(tok_path, subfolder=tok_sub or "", trust_remote_code=True)
+        # The v3 Turbo tokenizer is a stock PreTrainedTokenizerFast (no auto_map); a
+        # caller-supplied checkpoint must not run its own code unless opted in.
+        self.tokenizer = AutoTokenizer.from_pretrained(tok_path, subfolder=tok_sub or "",
+                                                       trust_remote_code=trust_remote_code_enabled())
         self.config = VieNeuV3TurboConfig.from_pretrained(checkpoint_path, subfolder=model_subfolder or "")
         # Weights live in a subfolder, so the Hub's download counter (which keys on the
         # root config.json) wouldn't register the load — touch the root file once so each
@@ -80,7 +93,8 @@ class VieNeuTTSv3Turbo:
             except Exception:
                 pass
         self.model = load_v3_turbo_checkpoint(checkpoint_path, device=self.device, dtype=self.dtype, subfolder=model_subfolder).eval()
-        self.audio_tokenizer = AutoModel.from_pretrained(moss_tokenizer_path, trust_remote_code=True).to(self.device).eval()
+        self.audio_tokenizer = AutoModel.from_pretrained(
+            moss_tokenizer_path, trust_remote_code=moss_trust_remote_code(moss_tokenizer_path)).to(self.device).eval()
 
         self.default_style = "tu_nhien"
 
@@ -116,6 +130,7 @@ class VieNeuTTSv3Turbo:
         """
         return int(self.config.default_style_token_id)
 
+    @gpu_work
     def _resolve_speaker_emb(self, speaker_emb: Optional[np.ndarray]) -> Optional[torch.Tensor]:
         if not self.use_speaker_embedding:
             return None
@@ -140,6 +155,7 @@ class VieNeuTTSv3Turbo:
         ``(speaker_emb, ref_codes)``. Compute once and reuse for every chunk.
         """
         wav, sr = self._load_mono(ref_audio, sr)
+        warn_ref_duration(wav.shape[-1], sr, max_seconds, logging.getLogger("Vieneu.V3Turbo"))
         if wav.shape[-1] > int(max_seconds * sr):
             wav = wav[..., : int(max_seconds * sr)]
         if denoise and self.denoiser is not None:
@@ -199,37 +215,6 @@ class VieNeuTTSv3Turbo:
                 tries += 1
             if tries:
                 logging.getLogger("Vieneu.V3Turbo").info("🔁 " + babble_log_line(best, tries, max_new_frames))
-        # Gap guard: hố im lặng CỨNG giữa chunk (xem vieneu_utils.core_utils).
-        # App chỉ chèn khoảng nghỉ ≤ 0.70 s giữa các đoạn, nên hố dài hơn mức đó
-        # hoặc nằm TRONG một lần sinh, hoặc do im lặng đuôi chunk này cộng im lặng
-        # đầu chunk sau. Không đâu trong repo kiểm năng lượng của đoạn vừa sinh nên
-        # hố lọt thẳng vào file main. Ở đây: hố quá trần -> sinh lại (best-of-N như
-        # babble), rồi CẮT bớt phần im lặng dư (cắt im lặng cứng không mất chữ).
-        gcfg = gap_guard_settings()
-        if gcfg["enabled"]:
-            g_sr = int(getattr(self, "sample_rate", 48_000))
-            g_best = gap_suspect(wav, g_sr)
-            g_tries = 0
-            while g_best[0] > 0 and g_tries < gcfg["retries"]:
-                c2 = gen()
-                w2 = self._decode_codes(c2)
-                cand = gap_suspect(w2, g_sr)
-                if gap_prefer(cand, g_best):
-                    codes, wav, g_best = c2, w2, cand
-                g_tries += 1
-            chunks_s = float(np.asarray(wav).size) / g_sr
-            wav, g_stats = cap_silence_gaps(wav, g_sr)
-            if g_stats.get("trimmed") or g_tries:
-                logging.getLogger("Vieneu.V3Turbo").info("🕳 " + gap_log_line(g_best, g_tries, g_stats))
-                gap_guard_note({
-                    "phonemes": (phonemes or "")[:80],
-                    "chunk_s": round(chunks_s, 2),
-                    "retries": g_tries,
-                    "hole_max_before_s": round(g_best[1], 2),
-                    "edge_max_before_s": round(g_best[2], 2),
-                    "trimmed_s": round(float(g_stats.get("excess_s", 0.0)), 2),
-                    "trimmed": g_stats.get("trimmed", []),
-                })
         return wav
 
     def infer_stream(self, phonemes: Optional[str]=None, text: Optional[str]=None, ref_codes: Optional[np.ndarray]=None, speaker_emb: Optional[np.ndarray]=None, style=None, use_ref_codes: bool=True, temperature: float=0.8, top_k: int=25, top_p: float=0.95, max_new_frames: int=300, chunk_frames: int=25, repetition_penalty: float=1.2, repetition_window: int=DEFAULT_REP_WINDOW, frame_cap: bool=True) -> Generator[np.ndarray, None, None]:
@@ -243,6 +228,8 @@ class VieNeuTTSv3Turbo:
             ref_codes = None
         style_id = self._resolve_style_id()
         prompt_2d = self._build_prompt_2d(phonemes, None, ref_codes, style_id)
+        # The stream before this one may hold _lock while it waits for a capture.
+        CAPTURE_LOCK.ensure_not_held("infer_stream")
         with self._lock:
             yield from self._stream_generate(prompt_2d, spk_t, temperature, top_k, top_p, max_new_frames, chunk_frames, repetition_penalty=repetition_penalty, repetition_window=repetition_window)
 
@@ -258,16 +245,19 @@ class VieNeuTTSv3Turbo:
 
     @torch.no_grad()
     def _generate_codes(self, phonemes, text, ref_codes, speaker_emb, style, use_ref_codes, temperature, top_k, top_p, max_new_frames, repetition_penalty: float=1.2, repetition_window: int=DEFAULT_REP_WINDOW) -> torch.LongTensor:
+        # Device work holds CAPTURE_LOCK shared frame by frame: a capture in
+        # another thread waits for one frame, not for the whole utterance.
         style_id = self._resolve_style_id()   # `style` deprecated/ignored
-        spk_t = self._resolve_speaker_emb(speaker_emb)
-        if not use_ref_codes:
-            ref_codes = None
-        prompt_2d = self._build_prompt_2d(phonemes, text, ref_codes, style_id)
-        input_2d = prompt_2d.unsqueeze(0).to(self.device)
-        prefill_embeds = self.model._build_inputs_embeds(input_2d, speaker_emb=spk_t)
-        prefill_out = self.model.semantic_backbone(inputs_embeds=prefill_embeds, use_cache=True, return_dict=True)
-        past_kv = prefill_out.past_key_values
-        h = prefill_out.last_hidden_state[:, -1]
+        with CAPTURE_LOCK.shared():
+            spk_t = self._resolve_speaker_emb(speaker_emb)
+            if not use_ref_codes:
+                ref_codes = None
+            prompt_2d = self._build_prompt_2d(phonemes, text, ref_codes, style_id)
+            input_2d = prompt_2d.unsqueeze(0).to(self.device)
+            prefill_embeds = self.model._build_inputs_embeds(input_2d, speaker_emb=spk_t)
+            prefill_out = self.model.semantic_backbone(inputs_embeds=prefill_embeds, use_cache=True, return_dict=True)
+            past_kv = prefill_out.past_key_values
+            h = prefill_out.last_hidden_state[:, -1]
         all_codes: List[torch.LongTensor] = []
         eos_id = self.config.speech_generation_end_token_id
         sgs_id = self.config.speech_generation_start_token_id
@@ -275,28 +265,31 @@ class VieNeuTTSv3Turbo:
         audio_pad = self.config.audio_pad_token_id
         hist = RepetitionHistory(n_vq, repetition_window) if not math.isclose(repetition_penalty, 1.0) else None
         for _ in range(max_new_frames):
-            frame_codes, last_local_out = self.model.decode_one_frame(h, text_token_id=torch.tensor([sgs_id], device=self.device), temperature=temperature, top_k=top_k, audio_top_p=top_p, repetition_penalty=repetition_penalty, history_by_channel=hist)
-            all_codes.append(frame_codes.cpu())
-            text_logits = self.model.text_lm_head(last_local_out[0, 0]).float()
-            if int(text_logits.argmax().item()) == eos_id:
-                break
-            slot_row = torch.full((1, 1, n_vq + 1), audio_pad, dtype=torch.long, device=self.device)
-            self._prepare_gen_slot_row(slot_row, frame_codes=frame_codes, sgs_id=sgs_id, audio_pad=audio_pad)
-            slot_embed = self.model._build_inputs_embeds(slot_row, speaker_emb=spk_t)
-            step_out = self.model.semantic_backbone(inputs_embeds=slot_embed, past_key_values=past_kv, use_cache=True, return_dict=True)
-            past_kv = step_out.past_key_values
-            h = step_out.last_hidden_state[:, 0]
+            with CAPTURE_LOCK.shared():
+                frame_codes, last_local_out = self.model.decode_one_frame(h, text_token_id=torch.tensor([sgs_id], device=self.device), temperature=temperature, top_k=top_k, audio_top_p=top_p, repetition_penalty=repetition_penalty, history_by_channel=hist)
+                all_codes.append(frame_codes.cpu())
+                text_logits = self.model.text_lm_head(last_local_out[0, 0]).float()
+                if int(text_logits.argmax().item()) == eos_id:
+                    break
+                slot_row = torch.full((1, 1, n_vq + 1), audio_pad, dtype=torch.long, device=self.device)
+                self._prepare_gen_slot_row(slot_row, frame_codes=frame_codes, sgs_id=sgs_id, audio_pad=audio_pad)
+                slot_embed = self.model._build_inputs_embeds(slot_row, speaker_emb=spk_t)
+                step_out = self.model.semantic_backbone(inputs_embeds=slot_embed, past_key_values=past_kv, use_cache=True, return_dict=True)
+                past_kv = step_out.past_key_values
+                h = step_out.last_hidden_state[:, 0]
         if not all_codes:
             return torch.zeros(0, self.config.n_vq, dtype=torch.long)
         return torch.stack(all_codes)
 
     @torch.no_grad()
     def _stream_generate(self, prompt_2d, spk_t, temperature, top_k, top_p, max_new_frames, chunk_frames, repetition_penalty: float=1.2, repetition_window: int=DEFAULT_REP_WINDOW) -> Generator[np.ndarray, None, None]:
-        input_2d = prompt_2d.unsqueeze(0).to(self.device)
-        prefill_embeds = self.model._build_inputs_embeds(input_2d, speaker_emb=spk_t)
-        prefill_out = self.model.semantic_backbone(inputs_embeds=prefill_embeds, use_cache=True, return_dict=True)
-        past_kv = prefill_out.past_key_values
-        h = prefill_out.last_hidden_state[:, -1]
+        # Device work holds CAPTURE_LOCK shared step by step, never across a yield.
+        with CAPTURE_LOCK.shared():
+            input_2d = prompt_2d.unsqueeze(0).to(self.device)
+            prefill_embeds = self.model._build_inputs_embeds(input_2d, speaker_emb=spk_t)
+            prefill_out = self.model.semantic_backbone(inputs_embeds=prefill_embeds, use_cache=True, return_dict=True)
+            past_kv = prefill_out.past_key_values
+            h = prefill_out.last_hidden_state[:, -1]
         eos_id = self.config.speech_generation_end_token_id
         sgs_id = self.config.speech_generation_start_token_id
         n_vq = self.config.n_vq
@@ -322,17 +315,18 @@ class VieNeuTTSv3Turbo:
             return cap
         try:
             for _ in range(max_new_frames):
-                frame_codes, last_local_out = self.model.decode_one_frame(h, text_token_id=torch.tensor([sgs_id], device=self.device), temperature=temperature, top_k=top_k, audio_top_p=top_p, repetition_penalty=repetition_penalty, history_by_channel=hist)
-                buffer.append(frame_codes.cpu())
-                text_logits = self.model.text_lm_head(last_local_out[0, 0]).float()
-                if int(text_logits.argmax().item()) == eos_id:
-                    break
-                slot_row = torch.full((1, 1, n_vq + 1), audio_pad, dtype=torch.long, device=self.device)
-                self._prepare_gen_slot_row(slot_row, frame_codes=frame_codes, sgs_id=sgs_id, audio_pad=audio_pad)
-                slot_embed = self.model._build_inputs_embeds(slot_row, speaker_emb=spk_t)
-                step_out = self.model.semantic_backbone(inputs_embeds=slot_embed, past_key_values=past_kv, use_cache=True, return_dict=True)
-                past_kv = step_out.past_key_values
-                h = step_out.last_hidden_state[:, 0]
+                with CAPTURE_LOCK.shared():
+                    frame_codes, last_local_out = self.model.decode_one_frame(h, text_token_id=torch.tensor([sgs_id], device=self.device), temperature=temperature, top_k=top_k, audio_top_p=top_p, repetition_penalty=repetition_penalty, history_by_channel=hist)
+                    buffer.append(frame_codes.cpu())
+                    text_logits = self.model.text_lm_head(last_local_out[0, 0]).float()
+                    if int(text_logits.argmax().item()) == eos_id:
+                        break
+                    slot_row = torch.full((1, 1, n_vq + 1), audio_pad, dtype=torch.long, device=self.device)
+                    self._prepare_gen_slot_row(slot_row, frame_codes=frame_codes, sgs_id=sgs_id, audio_pad=audio_pad)
+                    slot_embed = self.model._build_inputs_embeds(slot_row, speaker_emb=spk_t)
+                    step_out = self.model.semantic_backbone(inputs_embeds=slot_embed, past_key_values=past_kv, use_cache=True, return_dict=True)
+                    past_kv = step_out.past_key_values
+                    h = step_out.last_hidden_state[:, 0]
                 if len(buffer) >= _target_frames():
                     wav = self._decode_codes_stream(torch.stack(buffer), reset=first_decode)
                     first_decode = False
@@ -401,6 +395,7 @@ class VieNeuTTSv3Turbo:
             import torchaudio
             return torchaudio.functional.resample(wav, sr, target)
 
+    @gpu_work
     def _encode_ref_wav(self, wav: torch.Tensor, sr: int) -> np.ndarray:
         """Waveform ``(ch, n)`` → MOSS codes ``(T, n_vq)``, ``T = n_padded / 3840``.
 
@@ -428,6 +423,7 @@ class VieNeuTTSv3Turbo:
         wav, sr = self._load_mono(ref_audio_path, None)
         return self._encode_ref_wav(wav, sr)
 
+    @gpu_work
     @torch.no_grad()
     def _decode_codes(self, codes: torch.LongTensor) -> np.ndarray:
         if codes.numel() == 0:
@@ -436,6 +432,7 @@ class VieNeuTTSv3Turbo:
         dec = self.audio_tokenizer.decode(c, return_dict=True)
         return dec.audio[0].mean(0).cpu().float().numpy()
 
+    @gpu_work
     @torch.no_grad()
     def _decode_codes_stream(self, codes: torch.LongTensor, *, reset: bool) -> np.ndarray:
         c2d = codes.permute(1, 0).to(self.device)
@@ -445,6 +442,7 @@ class VieNeuTTSv3Turbo:
             audio = audio[:, :, : int(out.audio_lengths[0].item())]
         return audio[0].mean(0).cpu().float().numpy()
 
+    @gpu_work
     def _reset_stream_session(self) -> None:
         reset = getattr(self.audio_tokenizer, '_reset_batch_decode_streaming_state', None)
         if callable(reset):

@@ -2,6 +2,7 @@
 
 [![Awesome](https://img.shields.io/badge/Awesome-NLP-green?logo=github)](https://github.com/keon/awesome-nlp)
 [![Discord](https://img.shields.io/badge/Discord-Join%20Us-5865F2?logo=discord&logoColor=white)](https://discord.gg/yJt8kzjzWZ)
+[![Sponsor](https://img.shields.io/github/sponsors/pnnbao97?label=Sponsor&logo=githubsponsors&color=EA4AAA)](https://github.com/sponsors/pnnbao97)
 
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/drive/1b9PO-lcGZX9pEkEwQmu8MfhSnjxKrALW?usp=sharing)
 [![Hugging Face VieNeu-TTS-v3-Turbo](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-v3--Turbo-red)](https://huggingface.co/pnnbao-ump/VieNeu-TTS-v3-Turbo)
@@ -17,7 +18,9 @@
 >
 > VieNeu-TTS v4 delivers **near-original voice cloning fidelity**, allowing a short reference clip to be reproduced with very high speaker similarity.
 >
-> Due to the strength of its voice-cloning capabilities and the potential for misuse, **v4 is proprietary and will not be open-sourced**. It is available exclusively through the **VieNeu API / vieneu.io**.
+> Due to the strength of its voice-cloning capabilities and the potential for misuse, **v4 is proprietary and will not be open-sourced**. It is available exclusively through the **[VieNeu API](https://docs.vieneu.io) / [vieneu.io](https://www.vieneu.io)**.
+>
+> **Using v4 from code or an AI agent:** API docs at **[docs.vieneu.io](https://docs.vieneu.io)** — base URL `https://api.vieneu.io/api/v1`, OpenAI-compatible `POST /v1/audio/speech`. Machine-readable: [llms.txt](https://docs.vieneu.io/llms.txt), [OpenAPI spec](https://docs.vieneu.io/openapi.json). No code: the hosted MCP server `https://api.vieneu.io/mcp` works in Claude, ChatGPT and Cursor ([guide](https://docs.vieneu.io/docs/integrations/mcp)).
 >
 > **VieNeu-TTS v3 Turbo remains the latest open-source version available in this repository.** Future open-source releases, including potential v3.x updates, may also be published here.
 
@@ -595,11 +598,11 @@ The merged model speaks that one voice from its packed speaker embedding (no ref
 
 ## 🌟 Star History
 
-<a href="https://github.com/pnnbao97/VieNeu-TTS/stargazers">
+<a href="https://www.star-history.com/?repos=pnnbao97%2Fvieneu-tts&type=date&legend=top-left">
  <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/pnnbao97/star-charts/main/charts/pnnbao97/VieNeu-TTS/dark.svg" />
-   <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/pnnbao97/star-charts/main/charts/pnnbao97/VieNeu-TTS/light.svg" />
-   <img alt="Star History Chart" src="https://raw.githubusercontent.com/pnnbao97/star-charts/main/charts/pnnbao97/VieNeu-TTS/light.svg" />
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=pnnbao97/vieneu-tts&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=pnnbao97/vieneu-tts&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=pnnbao97/vieneu-tts&type=date&legend=top-left" />
  </picture>
 </a>
 

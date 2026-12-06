@@ -46,6 +46,14 @@ def _cap_frames(sampling: dict, cap: int) -> dict:
     out["max_new_frames"] = min(out.get("max_new_frames", 300), cap)
     return out
 
+
+def _phonemize(text: str, phoneme_dict: Optional[dict]) -> str:
+    """``phonemize_text_with_emotions``; ``phoneme_dict`` is passed only when given, so
+    code that patches it here with a one-argument wrapper keeps working (#207)."""
+    if phoneme_dict:
+        return phonemize_text_with_emotions(text, phoneme_dict=phoneme_dict)
+    return phonemize_text_with_emotions(text)
+
 logger = logging.getLogger("Vieneu.V3Turbo")
 
 
@@ -109,22 +117,25 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
                 wav_trimmed = wav[start:end]
 
         if out_path is None:
+            tmp_kwargs = {"prefix": "temp_clone_optimized_", "suffix": ".wav"}
             try:
                 secure_dir = Path.home() / ".cache" / "vieneu" / "tmp"
-            except Exception:
-                secure_dir = Path("./outputs/tmp")
-
-            secure_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                secure_dir.chmod(0o700)
-            except Exception:
-                pass
-
-            fd, out_path = tempfile.mkstemp(
-                prefix="temp_clone_optimized_",
-                suffix=".wav",
-                dir=str(secure_dir)
-            )
+                secure_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    secure_dir.chmod(0o700)
+                except OSError:
+                    pass
+                fd, out_path = tempfile.mkstemp(dir=str(secure_dir), **tmp_kwargs)
+            except (OSError, RuntimeError) as e:
+                # ~/.cache can be unwritable (Windows "[WinError 5] Access is
+                # denied" from folder ACLs or antivirus, read-only home, no home
+                # at all). Fall back to the system temp dir: mkstemp still
+                # creates the file with O_EXCL and mode 0600, so it stays safe.
+                logger.warning(
+                    "Cannot use ~/.cache/vieneu/tmp for the cleaned reference (%s); "
+                    "using the system temp directory instead.", e,
+                )
+                fd, out_path = tempfile.mkstemp(**tmp_kwargs)
             os.close(fd)
             out_path = Path(out_path)
 
@@ -219,6 +230,9 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         # Static-batching (GPU/PyTorch). Dựng lười ở lần batch đầu; None trên CPU/ONNX.
         self.max_batch_size = max(1, int(max_batch_size))
         self._batch_engine = None
+        # One batch engine per model: a second one would capture, and keep, a
+        # second set of CUDA graphs.
+        self._batch_lock = threading.Lock()
         # Streaming scheduler (GPU/PyTorch): một worker thread + một CUDA graph
         # phục vụ mọi `infer_stream` đang chạy. Dựng lười ở lần stream đầu.
         self.max_streams = max(1, int(max_streams))
@@ -498,9 +512,14 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         if self.backend != "pytorch":
             return None
         if self._batch_engine is None:
-            from .v3_turbo_serve import V3TurboBatchEngine
-            self._batch_engine = V3TurboBatchEngine(self.engine)
-            self._batch_engine.babble_retries = self.babble_retries
+            # A server's loader thread (warm-up) and its first request can get
+            # here together; both must end up with the same engine.
+            with self._batch_lock:
+                if self._batch_engine is None:
+                    from .v3_turbo_serve import V3TurboBatchEngine
+                    engine = V3TurboBatchEngine(self.engine)
+                    engine.babble_retries = self.babble_retries
+                    self._batch_engine = engine
         return self._batch_engine
 
     def _fused_available(self) -> bool:
@@ -518,6 +537,10 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         """
         if not self._fused_available():
             return None
+        # The scheduler is captured under _stream_lock: a thread holding
+        # CAPTURE_LOCK must not wait for it.
+        from ._v3_turbo_engine.capture_lock import CAPTURE_LOCK
+        CAPTURE_LOCK.ensure_not_held("infer_stream")
         with self._stream_lock:
             if self._stream_sched is None:
                 from .v3_turbo_serve.stream import V3TurboStreamScheduler
@@ -535,6 +558,7 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         use_ref_codes: bool,
         batch_size: int,
         sampling: dict,
+        phoneme_dict: Optional[dict] = None,
     ) -> List[np.ndarray]:
         """Synthesize one waveform per chunk (no join, no watermark).
 
@@ -556,7 +580,7 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         # decide how many share a forward.
         if engine is None and self._fused_available():
             engine = self._get_batch_engine()
-        phs = [phonemize_text_with_emotions(c) for c in chunks]
+        phs = [_phonemize(c, phoneme_dict) for c in chunks]
 
         def _one(ph: str) -> np.ndarray:
             return self.engine.infer(
@@ -604,6 +628,8 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         crossfade_p: float = 0.0,
         apply_watermark: bool = True,
         batch_size: Optional[int] = None,   # GPU: trần chunk/forward (None → self.max_batch_size; 1 → tắt batch)
+        *,
+        phoneme_dict: Optional[dict] = None,
         **kwargs: Any,
     ) -> np.ndarray:
         """Synthesize ``text`` into one 48 kHz waveform.
@@ -611,6 +637,10 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         ``style`` is deprecated and ignored (kept only so older code keeps running):
         the reading style comes from the reference voice, so output is always the
         natural style.
+
+        ``phoneme_dict`` optionally overrides the phonemes of specific words, e.g.
+        ``{"chánh": "tʃˈeɜɲ"}`` (whole word, case-insensitive, matched after text
+        normalization; see :func:`~vieneu_utils.phonemize_text.phonemize_text_with_emotions`).
         """
         speaker_emb, ref_codes = self._resolve_ref(voice, ref_audio, denoise, use_ref_codes)
 
@@ -626,7 +656,7 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         )
         # GPU gộp các chunk vào cùng forward; CPU/1-chunk chạy tuần tự (xem _infer_chunks).
         all_wavs = self._infer_chunks(
-            chunks, speaker_emb, ref_codes, use_ref_codes, bs, sampling
+            chunks, speaker_emb, ref_codes, use_ref_codes, bs, sampling, phoneme_dict
         )
 
         # Im lặng theo loại ranh giới: ngắt đoạn > hết câu > ngắt trong câu.
@@ -651,6 +681,8 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         repetition_window: int = DEFAULT_REP_WINDOW,
         max_chars: int = 256,
         apply_watermark: bool = True,
+        *,
+        phoneme_dict: Optional[dict] = None,
         **kwargs: Any,
     ) -> Generator[np.ndarray, None, None]:
         """Synthesize ``text`` and yield 48 kHz float32 audio as it is generated.
@@ -660,7 +692,7 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         share a CUDA graph and one codec session, so a server can stream to
         many listeners at once — first audio in ~110-135 ms with up to 8
         streams on an RTX 3060. On CPU/ONNX the engine's own frame-level
-        streaming runs, one call at a time.
+        streaming runs, one call at a time. ``phoneme_dict``: see :meth:`infer`.
         """
         speaker_emb, ref_codes = self._resolve_ref(voice, ref_audio, denoise, use_ref_codes)
         chunks, gaps = normalize_to_chunks_v3_with_gaps(text, max_chars=max_chars)
@@ -672,10 +704,12 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         sched = self._get_stream_scheduler()
         if sched is not None:
             per_chunk = self._stream_chunks_gpu(sched, chunks, speaker_emb, ref_codes,
-                                                use_ref_codes, max_new_frames, sampling)
+                                                use_ref_codes, max_new_frames, sampling,
+                                                phoneme_dict)
         else:
             per_chunk = self._stream_chunks_engine(chunks, speaker_emb, ref_codes,
-                                                   use_ref_codes, max_new_frames, sampling)
+                                                   use_ref_codes, max_new_frames, sampling,
+                                                   phoneme_dict)
         sr = self.sample_rate
         last_out: Optional[np.ndarray] = None   # mẩu audio cuối đã phát của chunk trước
         for ci, subs in enumerate(per_chunk):
@@ -695,12 +729,12 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
                 yield self._apply_watermark(sub) if apply_watermark else sub
 
     def _stream_chunks_engine(self, chunks, speaker_emb, ref_codes, use_ref_codes,
-                              max_new_frames, sampling):
+                              max_new_frames, sampling, phoneme_dict=None):
         """One audio iterator per text chunk from the engine's own streaming
         (PyTorch single path or ONNX); a full ``infer`` per chunk if it has none."""
         stream_fn = getattr(self.engine, "infer_stream", None)
         for chunk in chunks:
-            ph = phonemize_text_with_emotions(chunk)
+            ph = _phonemize(chunk, phoneme_dict)
             gen_kwargs = dict(
                 phonemes=ph, speaker_emb=speaker_emb, ref_codes=ref_codes,
                 use_ref_codes=use_ref_codes,
@@ -709,7 +743,7 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
             yield stream_fn(**gen_kwargs) if stream_fn is not None else (self.engine.infer(**gen_kwargs),)
 
     def _stream_chunks_gpu(self, sched, chunks, speaker_emb, ref_codes, use_ref_codes,
-                           max_new_frames, sampling):
+                           max_new_frames, sampling, phoneme_dict=None):
         """One audio iterator per text chunk through the stream scheduler.
 
         Chunk ``i+1`` is submitted the moment chunk ``i``'s last frame is
@@ -718,7 +752,7 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         whole chunk's wait. Abandoning the iterator cancels whatever is queued.
         """
         def submit(ci):
-            ph = phonemize_text_with_emotions(chunks[ci])
+            ph = _phonemize(chunks[ci], phoneme_dict)
             return sched.submit(
                 phonemes=ph, speaker_emb=speaker_emb, ref_codes=ref_codes,
                 use_ref_codes=use_ref_codes,
@@ -772,6 +806,8 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
         max_chars: int = 256,
         apply_watermark: bool = True,
         batch_size: Optional[int] = None,
+        *,
+        phoneme_dict: Optional[dict] = None,
         **kwargs: Any,
     ) -> List[np.ndarray]:
         """Synthesize many texts, returning one waveform each (same order as ``texts``).
@@ -809,7 +845,7 @@ class V3TurboVieNeuTTS(BaseVieneuTTS):
             return [empty for _ in texts]
 
         flat_wavs = self._infer_chunks(
-            flat_chunks, speaker_emb, ref_codes, use_ref_codes, bs, sampling
+            flat_chunks, speaker_emb, ref_codes, use_ref_codes, bs, sampling, phoneme_dict
         )
 
         # Gom wav về đúng text (thứ tự flat_wavs khớp flat_chunks/owner), rồi join từng text.
